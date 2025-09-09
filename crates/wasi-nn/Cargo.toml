@@ -31,10 +31,10 @@ wasmtime = { workspace = true, features = [
 tracing = { workspace = true }
 thiserror = { workspace = true }
 
-ort = { version = "2.0.0-rc.2", default-features = false, features = [
-    "copy-dylibs",
+ort = { version = "2.0.0-rc.10", default-features = false, features = [
+    "copy-dylibs", "std",
 ], optional = true }
-tch = { version = "0.17.0", default-features = false, optional = true}
+tch = { version = "0.18.0", default-features = false, optional = true}
 
 [target.'cfg(target_pointer_width = "64")'.dependencies]
 openvino = { version = "0.9.0", features = [
@@ -64,7 +64,7 @@ wasmtime = { workspace = true, features = ["cranelift"] }
 tracing-subscriber = { workspace = true }
 
 [features]
-default = ["openvino", "winml"]
+default = ["openvino", "winml", "onnx"]
 # OpenVINO is available on all platforms; it requires OpenVINO to be installed.
 openvino = ["dep:openvino"]
 # ONNX is available on all platforms.
@@ -75,6 +75,7 @@ onnx-download = ["onnx", "ort/download-binaries"]
 winml = ["dep:windows"]
 # PyTorch is available on all platforms; requires Libtorch to be installed
 pytorch = ["dep:tch"]
+pytorch-download = ["pytorch", "tch/download-libtorch"]
 
 [[test]]
 name = "test-programs"

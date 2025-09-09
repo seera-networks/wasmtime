@@ -7,7 +7,8 @@ use crate::backend::{Id, read};
 use crate::wit::types::{ExecutionTarget, GraphEncoding, Tensor, TensorType};
 use crate::{ExecutionContext, Graph};
 use anyhow::Context;
-use ort::{GraphOptimizationLevel, Session, inputs};
+use ort::inputs;
+use ort::session::{Session, builder::GraphOptimizationLevel};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -177,17 +178,18 @@ impl BackendExecutionContext for OnnxExecutionContext {
                     input_slot.tensor.replace(input.tensor.clone());
                 }
 
-                let mut session_inputs: Vec<ort::SessionInputValue<'_>> = vec![];
+                let mut session_inputs: Vec<ort::session::SessionInputValue<'_>> = vec![];
                 for i in &self.inputs {
                     session_inputs.extend(to_input_value(i)?);
                 }
-                let session = self.session.lock().unwrap();
+                let mut session = self.session.lock().unwrap();
                 let session_outputs = session.run(session_inputs.as_slice())?;
 
                 let mut output_tensors = Vec::new();
                 for i in 0..self.outputs.len() {
                     // TODO: fix preexisting gap--this only handles f32 tensors.
-                    let raw: (Vec<i64>, &[f32]) = session_outputs[i].try_extract_raw_tensor()?;
+                    let raw: (&ort::tensor::Shape, &[_]) =
+                        session_outputs[i].try_extract_tensor()?;
                     let f32s = raw.1.to_vec();
                     let output = &mut self.outputs[i];
                     let tensor = Tensor {
@@ -206,15 +208,16 @@ impl BackendExecutionContext for OnnxExecutionContext {
 
             // WITX
             None => {
-                let mut session_inputs: Vec<ort::SessionInputValue<'_>> = vec![];
+                let mut session_inputs: Vec<ort::session::SessionInputValue<'_>> = vec![];
                 for i in &self.inputs {
                     session_inputs.extend(to_input_value(i)?);
                 }
-                let session = self.session.lock().unwrap();
+                let mut session = self.session.lock().unwrap();
                 let session_outputs = session.run(session_inputs.as_slice())?;
                 for i in 0..self.outputs.len() {
                     // TODO: fix preexisting gap--this only handles f32 tensors.
-                    let raw: (Vec<i64>, &[f32]) = session_outputs[i].try_extract_raw_tensor()?;
+                    let raw: (&ort::tensor::Shape, &[_]) =
+                        session_outputs[i].try_extract_tensor()?;
                     let f32s = raw.1.to_vec();
                     let output = &mut self.outputs[i];
                     output.tensor.replace(Tensor {
@@ -265,7 +268,7 @@ struct Shape {
 }
 
 impl Shape {
-    fn from_onnx_input(input: &ort::Input) -> Result<Self, BackendError> {
+    fn from_onnx_input(input: &ort::session::Input) -> Result<Self, BackendError> {
         let name = input.name.clone();
         let (dimensions, ty) = convert_value_type(&input.input_type)?;
         Ok(Self {
@@ -275,7 +278,7 @@ impl Shape {
         })
     }
 
-    fn from_onnx_output(output: &ort::Output) -> Result<Self, BackendError> {
+    fn from_onnx_output(output: &ort::session::Output) -> Result<Self, BackendError> {
         let name = output.name.clone();
         let (dimensions, ty) = convert_value_type(&output.output_type)?;
         Ok(Self {
@@ -322,10 +325,14 @@ impl Shape {
     }
 }
 
-fn convert_value_type(vt: &ort::ValueType) -> Result<(Vec<i64>, TensorType), BackendError> {
+fn convert_value_type(vt: &ort::value::ValueType) -> Result<(Vec<i64>, TensorType), BackendError> {
     match vt {
-        ort::ValueType::Tensor { ty, dimensions } => {
-            let dims = dimensions.clone();
+        ort::value::ValueType::Tensor {
+            ty,
+            shape,
+            dimension_symbols: _,
+        } => {
+            let dims = shape.to_vec();
             let ty = (*ty).try_into()?;
             Ok((dims, ty))
         }
@@ -341,15 +348,15 @@ fn convert_i64(i: &i64) -> Result<u32, BackendError> {
     })
 }
 
-impl TryFrom<ort::TensorElementType> for TensorType {
+impl TryFrom<ort::tensor::TensorElementType> for TensorType {
     type Error = BackendError;
-    fn try_from(ty: ort::TensorElementType) -> Result<Self, Self::Error> {
+    fn try_from(ty: ort::tensor::TensorElementType) -> Result<Self, Self::Error> {
         match ty {
-            ort::TensorElementType::Float32 => Ok(TensorType::Fp32),
-            ort::TensorElementType::Float64 => Ok(TensorType::Fp64),
-            ort::TensorElementType::Uint8 => Ok(TensorType::U8),
-            ort::TensorElementType::Int32 => Ok(TensorType::I32),
-            ort::TensorElementType::Int64 => Ok(TensorType::I64),
+            ort::tensor::TensorElementType::Float32 => Ok(TensorType::Fp32),
+            ort::tensor::TensorElementType::Float64 => Ok(TensorType::Fp64),
+            ort::tensor::TensorElementType::Uint8 => Ok(TensorType::U8),
+            ort::tensor::TensorElementType::Int32 => Ok(TensorType::I32),
+            ort::tensor::TensorElementType::Int64 => Ok(TensorType::I64),
             _ => Err(BackendError::BackendAccess(anyhow::anyhow!(
                 "unsupported tensor type: {ty:?}"
             ))),
@@ -357,7 +364,9 @@ impl TryFrom<ort::TensorElementType> for TensorType {
     }
 }
 
-fn to_input_value(slot: &TensorSlot) -> Result<[ort::SessionInputValue<'_>; 1], BackendError> {
+fn to_input_value(
+    slot: &TensorSlot,
+) -> Result<[ort::session::SessionInputValue<'_>; 1], BackendError> {
     match &slot.tensor {
         Some(tensor) => match tensor.ty {
             TensorType::Fp32 => {
@@ -367,8 +376,10 @@ fn to_input_value(slot: &TensorSlot) -> Result<[ort::SessionInputValue<'_>; 1], 
                     .iter()
                     .map(|d| *d as i64) // TODO: fewer conversions
                     .collect::<Vec<i64>>();
-                Ok(inputs![(dimensions, Arc::new(data.into_boxed_slice()))]
-                    .context("failed to create ONNX session input")?)
+                Ok(inputs![
+                    ort::value::Tensor::from_array((dimensions, data.into_boxed_slice()))
+                        .context("failed to create ONNX session input")?
+                ])
             }
             _ => {
                 unimplemented!("{:?} not supported by ONNX", tensor.ty);
